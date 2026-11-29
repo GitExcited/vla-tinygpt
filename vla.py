@@ -54,6 +54,11 @@ class Config:
     relearn_lr: Optional[float] = None   # stage-3 LR; None = lr
     weight_decay: float = 0.1
     orth_weight_decay: Optional[float] = None   # stage-2 weight decay; None = weight_decay
+    # stage 2: which parts train (parts: tok, pos, block0..blockN-1, ln_f, head; comma-separated).
+    # orth_trainable = only these train; orth_frozen = all but these train. Frozen parts get no
+    # update and no weight decay. Empty = everything trains (as before).
+    orth_trainable: str = ""
+    orth_frozen: str = ""
     grad_clip: float = 1.0
     # stage lengths
     pretrain_steps: int = 5000
@@ -113,7 +118,35 @@ STAGE12_FIELDS = ("seed", "smoke", "block_size", "d_model", "n_layer", "n_head",
                   "lr", "orth_lr", "weight_decay", "grad_clip", "pretrain_steps", "orth_steps",
                   "tie_weights", "stage2_depths")
 # added later; part of the key only when changed from the default, so older checkpoints stay valid
-STAGE12_FIELDS_NEW = ("orth_weight_decay", "code_source", "strip_comments", "save_stage1")
+STAGE12_FIELDS_NEW = ("orth_weight_decay", "code_source", "strip_comments", "save_stage1",
+                      "orth_trainable", "orth_frozen")
+
+
+def part_of(name: str) -> str:
+    """Parameter name -> part: tok, pos, block<i>, ln_f, head."""
+    if name.startswith("blocks."):
+        return "block" + name.split(".")[1]
+    return name.split(".")[0]
+
+
+def stage2_params(model, cfg):
+    """Parameters that train in stage 2 (all of them unless orth_trainable / orth_frozen is set)."""
+    if cfg.orth_trainable and cfg.orth_frozen:
+        raise SystemExit("set orth_trainable or orth_frozen, not both")
+    names = dict(model.named_parameters())
+    known = {part_of(n) for n in names}
+    spec = cfg.orth_trainable or cfg.orth_frozen
+    if not spec:
+        return list(names.values())
+    parts = {p.strip() for p in spec.split(",") if p.strip()}
+    if parts - known:
+        raise SystemExit(f"unknown parts {sorted(parts - known)}; known: {sorted(known)}")
+    keep = (lambda p: p in parts) if cfg.orth_trainable else (lambda p: p not in parts)
+    if cfg.tie_weights and keep("tok") != keep("head"):
+        raise SystemExit("tied weights: tok and head are one tensor, freeze both or neither")
+    chosen = [v for n, v in names.items() if keep(part_of(n))]
+    log(f"    stage 2 trains {sorted({part_of(n) for n in names if keep(part_of(n))})}")
+    return chosen
 
 ARMS = {"A": "pre_A", "B": None, "C": "pre_C", "S": None}   # arm -> stage-1 dataset
 SUBSETS = ["seen", "fresh"]
@@ -415,17 +448,19 @@ def eval_loss(model, chunks, cfg: Config) -> float:
 
 def train_stage(model, stream, steps, lr, cfg, eval_sets, eval_every, stage, step_offset=0,
                 dense_until=0, dense_every=1, dense_sets=None, snapshot_at=(), snapshots=None,
-                weight_decay=None):
+                weight_decay=None, params=None):
     """Train for `steps` steps; return a log of evals (including step 0, before any update).
 
     Sparse points (every `eval_every` steps, and the last step) score all `eval_sets`.
     Dense points (every `dense_every` steps up to `dense_until`) score only `dense_sets`
     (default: all). At each step in `snapshot_at` a CPU copy of the weights goes into
     `snapshots[step]`. Neither evals nor snapshots change the training itself.
-    `weight_decay` overrides cfg.weight_decay for this stage.
+    `weight_decay` overrides cfg.weight_decay for this stage; `params` (default: all) are the
+    parameters the optimizer updates -- the rest stay exactly as they are.
     """
     wd = cfg.weight_decay if weight_decay is None else weight_decay
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+    params = list(model.parameters()) if params is None else params
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=wd)
     model.train()
     rows = []
     dense_sets = list(eval_sets) if dense_sets is None else dense_sets
@@ -439,9 +474,9 @@ def train_stage(model, stream, steps, lr, cfg, eval_sets, eval_every, stage, ste
     for s in range(1, steps + 1):
         x, y = stream.next()
         loss = model(x, y)[1]        # [1] only: holding the logits through backward wastes ~1.5 GB
-        opt.zero_grad(set_to_none=True)
+        model.zero_grad(set_to_none=True)   # all parameters, so frozen ones never pile up gradients
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
         opt.step()
         if s % 1000 == 0:
             log(f"    {stage} step {s}/{steps}")
@@ -535,7 +570,8 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
                                     dense_until=cfg.stage2_dense_steps,
                                     dense_every=cfg.stage2_dense_every,
                                     snapshot_at=set(depths), snapshots=by_depth,
-                                    weight_decay=cfg.orth_weight_decay)
+                                    weight_decay=cfg.orth_weight_decay,
+                                    params=stage2_params(model, cfg))
             os.makedirs(ckpt_dir, exist_ok=True)
             saved = {"depths": by_depth, "stages12": stages12, "probes": probes, "config": asdict(cfg)}
             if stage1_state is not None:
