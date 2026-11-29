@@ -53,6 +53,7 @@ class Config:
     orth_lr: Optional[float] = None      # stage-2 LR; None = lr
     relearn_lr: Optional[float] = None   # stage-3 LR; None = lr
     weight_decay: float = 0.1
+    orth_weight_decay: Optional[float] = None   # stage-2 weight decay; None = weight_decay
     grad_clip: float = 1.0
     # stage lengths
     pretrain_steps: int = 5000
@@ -73,6 +74,13 @@ class Config:
     relearn_tokens: int = 1_000_000   # ~2.4% of the ~41M stage-1 tokens
     val_tokens: int = 300_000
     data_dir: str = "data_cache"
+    # stage-2 (code) data
+    code_source: str = "codeparrot/codeparrot-clean-valid"   # HF dataset with a "content" field
+    strip_comments: bool = False   # remove Python comments and docstrings from the code
+    # saved for layers.py; these change nothing about training
+    save_stage1: bool = False      # keep the end-of-stage-1 weights in the stages-1-2 checkpoint
+    relearn_snapshots: str = ""    # stage 3, fresh pile: save weights at these steps (e.g. "1,5,10,25,50,100,500")
+    relearn_snapshot_depth: int = 0   # ...for stage 3 started from this stage-2 depth (0 = last depth)
 
     @property
     def tokens_per_step(self) -> int:
@@ -104,6 +112,8 @@ V2_SMOKE_OVERRIDES = dict(V2_OVERRIDES, stage2_depths="100,500,1500", relearn_to
 STAGE12_FIELDS = ("seed", "smoke", "block_size", "d_model", "n_layer", "n_head", "batch_size",
                   "lr", "orth_lr", "weight_decay", "grad_clip", "pretrain_steps", "orth_steps",
                   "tie_weights", "stage2_depths")
+# added later; part of the key only when changed from the default, so older checkpoints stay valid
+STAGE12_FIELDS_NEW = ("orth_weight_decay", "code_source", "strip_comments", "save_stage1")
 
 ARMS = {"A": "pre_A", "B": None, "C": "pre_C", "S": None}   # arm -> stage-1 dataset
 SUBSETS = ["seen", "fresh"]
@@ -160,8 +170,77 @@ def load_smoke_data(cfg: Config):
     return data, vocab
 
 
-def _stream_tokens(enc, n_tokens, path, field, name=None, split="train"):
-    """Tokenize documents from a streamed HF dataset until n_tokens are collected."""
+def strip_python(src: str):
+    """Python source with comments and docstrings removed, or None if it can't be tokenized.
+
+    Removed: every # comment, and every statement that is only a string literal (docstrings,
+    and the rare bare string). Kept: all other strings, identifiers, code. Runs of blank lines
+    left behind are collapsed to one blank line, and trailing spaces are dropped.
+    """
+    import io, re, tokenize
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
+        return None
+    lines = src.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+
+    def off(rc):
+        r, c = rc
+        return starts[r - 1] + c if r - 1 < len(starts) else len(src)
+
+    skip = (tokenize.NL, tokenize.COMMENT)
+    cuts = []
+    prev_sig = tokenize.NEWLINE                    # the file starts a new statement
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.type == tokenize.COMMENT:
+            cuts.append((off(t.start), off(t.end)))
+        elif t.type == tokenize.STRING and prev_sig in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+            j = i                                  # implicit concatenation: "a" "b"
+            while j + 1 < len(toks) and toks[j + 1].type in (tokenize.STRING,) + skip:
+                j += 1
+            k = j + 1
+            while k < len(toks) and toks[k].type in skip:
+                k += 1
+            if k >= len(toks) or toks[k].type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                cuts.append((off(t.start), off(toks[j].end)))
+                prev_sig = tokenize.STRING
+                i = j + 1
+                continue
+        if t.type not in skip:
+            prev_sig = t.type
+        i += 1
+
+    def whole_lines(a, b):
+        """Widen a cut to the full line(s) when nothing but whitespace shares them."""
+        ls = src.rfind("\n", 0, a) + 1
+        le = src.find("\n", b)
+        le = len(src) if le == -1 else le + 1
+        if not src[ls:a].strip() and not src[b:le].strip():
+            return ls, le
+        return a, b
+
+    out, pos = [], 0
+    for a, b in sorted(whole_lines(a, b) for a, b in cuts):
+        if a >= pos:
+            out.append(src[pos:a])
+            pos = b
+    out.append(src[pos:])
+    text = "".join(out)
+    text = re.sub(r"[ \t]+(?=\n)", "", text)           # trailing spaces
+    text = re.sub(r"\n{3,}", "\n\n", text)             # at most one blank line in a row
+    return text if text.strip() else None
+
+
+def _stream_tokens(enc, n_tokens, path, field, name=None, split="train", transform=None, stats=None):
+    """Tokenize documents from a streamed HF dataset until n_tokens are collected.
+
+    `transform(text)` may rewrite a document or return None to drop it; `stats` (a dict)
+    collects characters before/after and the number of dropped documents."""
     from datasets import load_dataset
     ds = load_dataset(path, name, split=split, streaming=True)
     pieces, total = [], 0
@@ -169,6 +248,16 @@ def _stream_tokens(enc, n_tokens, path, field, name=None, split="train"):
         text = ex[field]
         if not text or not text.strip():
             continue
+        if transform is not None:
+            new = transform(text)
+            if stats is not None:
+                stats["docs"] = stats.get("docs", 0) + 1
+                stats["chars_before"] = stats.get("chars_before", 0) + len(text)
+                stats["chars_after"] = stats.get("chars_after", 0) + (len(new) if new else 0)
+                stats["dropped"] = stats.get("dropped", 0) + (new is None)
+            if new is None:
+                continue
+            text = new
         ids = enc.encode_ordinary(text)
         ids.append(enc.eot_token)                 # document separator
         pieces.append(np.asarray(ids, dtype=np.uint16))
@@ -186,15 +275,27 @@ def load_real_data(cfg: Config):
     n_pre = cfg.pretrain_steps * cfg.tokens_per_step
     n_orth = cfg.orth_steps * cfg.tokens_per_step
     os.makedirs(cfg.data_dir, exist_ok=True)
-    cache = os.path.join(cfg.data_dir, f"real_{n_pre}_{n_orth}_{cfg.relearn_tokens}_{cfg.val_tokens}.npz")
+    suffix = ""
+    if cfg.code_source != Config.code_source:
+        suffix += "_" + cfg.code_source.replace("/", "-")
+    if cfg.strip_comments:
+        suffix += "_nocomments"
+    cache = os.path.join(cfg.data_dir, f"real_{n_pre}_{n_orth}_{cfg.relearn_tokens}_{cfg.val_tokens}{suffix}.npz")
     if os.path.exists(cache):
         return dict(np.load(cache)), enc.n_vocab
 
-    log("downloading + tokenizing data (first run only)")
+    log(f"downloading + tokenizing data (first run only) -> {cache}")
     pre_all = _stream_tokens(enc, n_pre + cfg.relearn_tokens, "roneneldan/TinyStories", "text")
     pre_val = _stream_tokens(enc, cfg.val_tokens, "roneneldan/TinyStories", "text", split="validation")
     pre_C = _stream_tokens(enc, n_pre, "Salesforce/wikitext", "text", name="wikitext-103-raw-v1")
-    orth_all = _stream_tokens(enc, n_orth + cfg.val_tokens, "codeparrot/codeparrot-clean-valid", "content")
+    stats = {}
+    orth_all = _stream_tokens(enc, n_orth + cfg.val_tokens, cfg.code_source, "content",
+                              transform=strip_python if cfg.strip_comments else None, stats=stats)
+    if stats:
+        stats["kept_char_fraction"] = stats["chars_after"] / max(stats["chars_before"], 1)
+        log(f"code stripping: {stats}")
+        with open(cache.replace(".npz", "_strip_stats.json"), "w") as f:
+            json.dump(stats, f, indent=1)
     data = {
         "pre_A": pre_all[:n_pre],
         "pre_C": pre_C,
@@ -313,15 +414,18 @@ def eval_loss(model, chunks, cfg: Config) -> float:
 
 
 def train_stage(model, stream, steps, lr, cfg, eval_sets, eval_every, stage, step_offset=0,
-                dense_until=0, dense_every=1, dense_sets=None, snapshot_at=(), snapshots=None):
+                dense_until=0, dense_every=1, dense_sets=None, snapshot_at=(), snapshots=None,
+                weight_decay=None):
     """Train for `steps` steps; return a log of evals (including step 0, before any update).
 
     Sparse points (every `eval_every` steps, and the last step) score all `eval_sets`.
     Dense points (every `dense_every` steps up to `dense_until`) score only `dense_sets`
     (default: all). At each step in `snapshot_at` a CPU copy of the weights goes into
     `snapshots[step]`. Neither evals nor snapshots change the training itself.
+    `weight_decay` overrides cfg.weight_decay for this stage.
     """
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg.weight_decay)
+    wd = cfg.weight_decay if weight_decay is None else weight_decay
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     model.train()
     rows = []
     dense_sets = list(eval_sets) if dense_sets is None else dense_sets
@@ -368,11 +472,17 @@ def stage2_depths(cfg: Config) -> list:
 
 
 def stage12_key(cfg: Config) -> str:
-    blob = json.dumps({f: getattr(cfg, f) for f in STAGE12_FIELDS}, sort_keys=True)
+    d = {f: getattr(cfg, f) for f in STAGE12_FIELDS}
+    d.update({f: getattr(cfg, f) for f in STAGE12_FIELDS_NEW if getattr(cfg, f) != getattr(Config, f)})
+    blob = json.dumps(d, sort_keys=True)
     return hashlib.sha1(blob.encode()).hexdigest()[:8]
 
 
-def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir: str):
+def relearn_snapshot_steps(cfg: Config) -> set:
+    return {int(s) for s in cfg.relearn_snapshots.split(",")} if cfg.relearn_snapshots else set()
+
+
+def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir: str, tag: str = "run"):
     set_seed(cfg.seed)
     init_state = copy.deepcopy(TinyGPT(cfg, vocab).state_dict())   # same init for every arm
     eval_sets = {"pre_val": chunks["pre_val"], "orth_val": chunks["orth_val"]}
@@ -408,6 +518,7 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
         else:
             model = model_from(init_state)
             stages12, probes, g = [], {}, 0
+            stage1_state = None
             if stage1 is not None:
                 # same stream seed for A and C: same shuffle order, different data
                 s1 = BatchStream(chunks[stage1], cfg.batch_size, cfg.seed + 1, cfg.device)
@@ -415,21 +526,30 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
                                         cfg.eval_every, "1_pretrain", g)
                 g += cfg.pretrain_steps
                 probes["after_stage1"] = probe(model, chunks, cfg)
+                if cfg.save_stage1:
+                    stage1_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             s2 = BatchStream(chunks["orth"], cfg.batch_size, cfg.seed + 2, cfg.device)
             by_depth = {}
             stages12 += train_stage(model, s2, cfg.orth_steps, orth_lr, cfg, eval_sets,
                                     cfg.eval_every, "2_orth", g,
                                     dense_until=cfg.stage2_dense_steps,
                                     dense_every=cfg.stage2_dense_every,
-                                    snapshot_at=set(depths), snapshots=by_depth)
+                                    snapshot_at=set(depths), snapshots=by_depth,
+                                    weight_decay=cfg.orth_weight_decay)
             os.makedirs(ckpt_dir, exist_ok=True)
-            torch.save({"depths": by_depth, "stages12": stages12, "probes": probes,
-                        "config": asdict(cfg)}, ckpt)
-            del model
+            saved = {"depths": by_depth, "stages12": stages12, "probes": probes, "config": asdict(cfg)}
+            if stage1_state is not None:
+                saved["stage1"] = stage1_state
+            torch.save(saved, ckpt)
+            del model, saved
 
         # stage 3 from every stage-2 depth: the fresh pile always, the seen pile at the end
         # of stage 2 only (the v1 memorization probe).
         relearn_by_depth = {}
+        snap_steps = relearn_snapshot_steps(cfg)
+        snap_depth = cfg.relearn_snapshot_depth or final
+        if snap_steps and arm != "S" and snap_depth not in depths:
+            raise SystemExit(f"relearn_snapshot_depth {snap_depth} is not one of the stage-2 depths {depths}")
         for depth in depths if arm != "S" else [final]:
             offset = 0 if arm == "S" else (cfg.pretrain_steps if stage1 else 0) + depth
             subsets = SUBSETS if depth == final else ["fresh"]
@@ -441,10 +561,17 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
                     if depth == final:
                         probes["stage3_start"] = probes[f"stage3_start_d{depth}"]
                 s3 = BatchStream(chunks[f"relearn_{sub}"], cfg.batch_size, cfg.seed + 3, cfg.device)
+                take = snap_steps if (snap_steps and sub == "fresh" and arm != "S" and depth == snap_depth) else set()
+                snaps = {}
                 relearn_by_depth[str(depth)][sub] = train_stage(
                     m, s3, cfg.relearn_steps, relearn_lr, cfg, s3_sets, cfg.relearn_eval_every,
                     f"3_relearn_{sub}", offset, dense_until=cfg.relearn_dense_steps,
-                    dense_every=1, dense_sets=["pre_val"])
+                    dense_every=1, dense_sets=["pre_val"], snapshot_at=take, snapshots=snaps)
+                if take:
+                    snap_path = os.path.join(ckpt_dir, f"{tag}_seed{cfg.seed}_arm{arm}_relearn_d{depth}.pt")
+                    torch.save({"steps": snaps, "depth": depth, "config": asdict(cfg),
+                                "stage12_ckpt": os.path.basename(ckpt)}, snap_path)
+                    del snaps
                 if depth == final:
                     probes[f"stage3_end_{sub}"] = probe(m, chunks, cfg)
                 del m
@@ -518,11 +645,12 @@ def main():
         log("data ready; --prepare-only, exiting")
         return
     chunks = {k: to_chunks(v, cfg.block_size) for k, v in data.items()}
-    out_dir = os.path.join(args.results_dir, args.tag or ("v2" if args.preset == "v2" else "main"))
+    tag = args.tag or ("v2" if args.preset == "v2" else "main")
+    out_dir = os.path.join(args.results_dir, tag)
     os.makedirs(out_dir, exist_ok=True)
     for seed in args.seeds:
         log(f"=== seed {seed} ===")
-        run_seed(replace(cfg, seed=seed), chunks, vocab, args.arms, out_dir, args.ckpt_dir)
+        run_seed(replace(cfg, seed=seed), chunks, vocab, args.arms, out_dir, args.ckpt_dir, tag)
     log(f"all done -> {out_dir}   (plot with: python plots.py {out_dir})")
 
 
