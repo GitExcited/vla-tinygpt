@@ -59,6 +59,9 @@ class Config:
     # update and no weight decay. Empty = everything trains (as before).
     orth_trainable: str = ""
     orth_frozen: str = ""
+    # stage 3: the same, for relearning (e.g. relearn_trainable=head: only the output head relearns)
+    relearn_trainable: str = ""
+    relearn_frozen: str = ""
     grad_clip: float = 1.0
     # stage lengths
     pretrain_steps: int = 5000
@@ -82,6 +85,7 @@ class Config:
     # stage-2 (code) data
     code_source: str = "codeparrot/codeparrot-clean-valid"   # HF dataset with a "content" field
     strip_comments: bool = False   # remove Python comments and docstrings from the code
+    strip_strings: bool = False    # also empty every other string literal ("Hello" -> ""); needs strip_comments
     # saved for layers.py; these change nothing about training
     save_stage1: bool = False      # keep the end-of-stage-1 weights in the stages-1-2 checkpoint
     relearn_snapshots: str = ""    # stage 3, fresh pile: save weights at these steps (e.g. "1,5,10,25,50,100,500")
@@ -119,7 +123,7 @@ STAGE12_FIELDS = ("seed", "smoke", "block_size", "d_model", "n_layer", "n_head",
                   "tie_weights", "stage2_depths")
 # added later; part of the key only when changed from the default, so older checkpoints stay valid
 STAGE12_FIELDS_NEW = ("orth_weight_decay", "code_source", "strip_comments", "save_stage1",
-                      "orth_trainable", "orth_frozen")
+                      "orth_trainable", "orth_frozen", "strip_strings")
 
 
 def part_of(name: str) -> str:
@@ -129,24 +133,33 @@ def part_of(name: str) -> str:
     return name.split(".")[0]
 
 
-def stage2_params(model, cfg):
-    """Parameters that train in stage 2 (all of them unless orth_trainable / orth_frozen is set)."""
-    if cfg.orth_trainable and cfg.orth_frozen:
-        raise SystemExit("set orth_trainable or orth_frozen, not both")
+def trainable_params(model, cfg, trainable: str, frozen: str, stage: str, quiet=False):
+    """Parameters that train (all of them unless `trainable` / `frozen` parts are given)."""
+    if trainable and frozen:
+        raise SystemExit(f"{stage}: set the trainable or the frozen parts, not both")
     names = dict(model.named_parameters())
     known = {part_of(n) for n in names}
-    spec = cfg.orth_trainable or cfg.orth_frozen
+    spec = trainable or frozen
     if not spec:
         return list(names.values())
     parts = {p.strip() for p in spec.split(",") if p.strip()}
     if parts - known:
         raise SystemExit(f"unknown parts {sorted(parts - known)}; known: {sorted(known)}")
-    keep = (lambda p: p in parts) if cfg.orth_trainable else (lambda p: p not in parts)
+    keep = (lambda p: p in parts) if trainable else (lambda p: p not in parts)
     if cfg.tie_weights and keep("tok") != keep("head"):
         raise SystemExit("tied weights: tok and head are one tensor, freeze both or neither")
     chosen = [v for n, v in names.items() if keep(part_of(n))]
-    log(f"    stage 2 trains {sorted({part_of(n) for n in names if keep(part_of(n))})}")
+    if not quiet:
+        log(f"    {stage} trains {sorted({part_of(n) for n in names if keep(part_of(n))})}")
     return chosen
+
+
+def stage2_params(model, cfg):
+    return trainable_params(model, cfg, cfg.orth_trainable, cfg.orth_frozen, "stage 2")
+
+
+def stage3_params(model, cfg, quiet=False):
+    return trainable_params(model, cfg, cfg.relearn_trainable, cfg.relearn_frozen, "stage 3", quiet)
 
 ARMS = {"A": "pre_A", "B": None, "C": "pre_C", "S": None}   # arm -> stage-1 dataset
 SUBSETS = ["seen", "fresh"]
@@ -203,12 +216,14 @@ def load_smoke_data(cfg: Config):
     return data, vocab
 
 
-def strip_python(src: str):
+def strip_python(src: str, strings: bool = False):
     """Python source with comments and docstrings removed, or None if it can't be tokenized.
 
     Removed: every # comment, and every statement that is only a string literal (docstrings,
     and the rare bare string). Kept: all other strings, identifiers, code. Runs of blank lines
     left behind are collapsed to one blank line, and trailing spaces are dropped.
+    strings=True also empties every other string literal, keeping its prefix and quotes
+    ('Hello world' -> '', f"x = {x}!" -> f"{x}"), so no English is left in strings either.
     """
     import io, re, tokenize
     try:
@@ -224,6 +239,7 @@ def strip_python(src: str):
         r, c = rc
         return starts[r - 1] + c if r - 1 < len(starts) else len(src)
 
+    FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)   # Python 3.12+ splits f-strings up
     skip = (tokenize.NL, tokenize.COMMENT)
     cuts = []
     prev_sig = tokenize.NEWLINE                    # the file starts a new statement
@@ -231,6 +247,8 @@ def strip_python(src: str):
     while i < len(toks):
         t = toks[i]
         if t.type == tokenize.COMMENT:
+            cuts.append((off(t.start), off(t.end)))
+        elif strings and t.type == FSTRING_MIDDLE:      # literal text inside an f-string (3.12+)
             cuts.append((off(t.start), off(t.end)))
         elif t.type == tokenize.STRING and prev_sig in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
             j = i                                  # implicit concatenation: "a" "b"
@@ -244,6 +262,13 @@ def strip_python(src: str):
                 prev_sig = tokenize.STRING
                 i = j + 1
                 continue
+        if strings and t.type == tokenize.STRING:       # not a docstring: keep prefix + quotes only
+            m = re.match(r"([A-Za-z]*)('''|\"\"\"|'|\")", t.string)
+            a, b = off(t.start), off(t.end)
+            if m and t.string.endswith(m.group(2)) and b - a == len(t.string):
+                body_a, body_b = a + len(m.group(0)), b - len(m.group(2))
+                if body_b > body_a:
+                    cuts.append((body_a, body_b))
         if t.type not in skip:
             prev_sig = t.type
         i += 1
@@ -311,8 +336,12 @@ def load_real_data(cfg: Config):
     suffix = ""
     if cfg.code_source != Config.code_source:
         suffix += "_" + cfg.code_source.replace("/", "-")
+    if cfg.strip_strings and not cfg.strip_comments:
+        raise SystemExit("strip_strings needs strip_comments=1")
     if cfg.strip_comments:
         suffix += "_nocomments"
+    if cfg.strip_strings:
+        suffix += "_nostrings"
     cache = os.path.join(cfg.data_dir, f"real_{n_pre}_{n_orth}_{cfg.relearn_tokens}_{cfg.val_tokens}{suffix}.npz")
     if os.path.exists(cache):
         return dict(np.load(cache)), enc.n_vocab
@@ -323,7 +352,8 @@ def load_real_data(cfg: Config):
     pre_C = _stream_tokens(enc, n_pre, "Salesforce/wikitext", "text", name="wikitext-103-raw-v1")
     stats = {}
     orth_all = _stream_tokens(enc, n_orth + cfg.val_tokens, cfg.code_source, "content",
-                              transform=strip_python if cfg.strip_comments else None, stats=stats)
+                              transform=((lambda s: strip_python(s, strings=cfg.strip_strings))
+                                         if cfg.strip_comments else None), stats=stats)
     if stats:
         stats["kept_char_fraction"] = stats["chars_after"] / max(stats["chars_before"], 1)
         log(f"code stripping: {stats}")
@@ -602,7 +632,8 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
                 relearn_by_depth[str(depth)][sub] = train_stage(
                     m, s3, cfg.relearn_steps, relearn_lr, cfg, s3_sets, cfg.relearn_eval_every,
                     f"3_relearn_{sub}", offset, dense_until=cfg.relearn_dense_steps,
-                    dense_every=1, dense_sets=["pre_val"], snapshot_at=take, snapshots=snaps)
+                    dense_every=1, dense_sets=["pre_val"], snapshot_at=take, snapshots=snaps,
+                    params=stage3_params(m, cfg, quiet=bool(relearn_by_depth) and len(relearn_by_depth) > 1))
                 if take:
                     snap_path = os.path.join(ckpt_dir, f"{tag}_seed{cfg.seed}_arm{arm}_relearn_d{depth}.pt")
                     torch.save({"steps": snaps, "depth": depth, "config": asdict(cfg),
