@@ -39,6 +39,13 @@ def middle_off(state):
     return out
 
 
+CMID = "edges, C's middle"
+
+
+def cmid_note(row):
+    return f" | edges on C's middle {row['swap'][CMID]['story']:.2f}" if CMID in row["swap"] else ""
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folders", nargs="+")
@@ -93,6 +100,15 @@ def main():
             blocks = [q for q in parts if q.startswith("block")]
             groups = {"head": ["head"], "edges": ["tok", "pos", "ln_f", "head"], "middle": blocks}
             groups.update({q: [q] for q in parts if q not in groups})
+            # arm A only: C's run with the same seed and settings, for the "A's old edges on C's middle"
+            # control (a middle trained just as long on code, that never knew stories)
+            other = None
+            if arm == "A":
+                ckpt_c = os.path.join(args.ckpt_dir, f"seed{seed}_armC_{stage12_key(cfg)}.pt")
+                if os.path.exists(ckpt_c):
+                    other = torch.load(ckpt_c, map_location="cpu")["depths"]
+                else:
+                    log(f"{tag} seed {seed}: no arm-C checkpoint, C-middle control skipped")
             base = score(s1)
             r = {"stage1": base, "stage1_middle_off": score(middle_off(s1)), "depths": {}}
             for depth in sorted(saved["depths"]):
@@ -103,6 +119,8 @@ def main():
                 # control: old edges with the middle switched off -- what the old ends do on their own
                 variants["edges, middle off"] = middle_off(variants["edges"])
                 variants["middle off"] = middle_off(s2)
+                if other is not None and depth in other:
+                    variants[CMID] = mix_parts(variants["edges"], other[depth], set(blocks))
                 for g, state in variants.items():
                     sw = score(state)
                     span = f2["story"] - base["story"]
@@ -113,9 +131,10 @@ def main():
                     f"{row['swap']['head']['recovery']:.2f} edges {row['swap']['edges']['recovery']:.2f} "
                     f"middle {row['swap']['middle']['recovery']:.2f} | edges+middle off "
                     f"{row['swap']['edges, middle off']['story']:.2f} (stage-1 model, middle off: "
-                    f"{r['stage1_middle_off']['story']:.2f})")
+                    f"{r['stage1_middle_off']['story']:.2f})"
+                    + cmid_note(row))
             report[f"seed{seed}_arm{arm}"] = r
-            del saved, model
+            del saved, model, other
 
             ds = sorted(r["depths"], key=int)
             lines += [f"## seed {seed}, arm {arm} (stage-1 story loss {base['story']:.2f}; "
