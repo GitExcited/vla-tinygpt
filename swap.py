@@ -121,6 +121,9 @@ def main():
                 variants["middle off"] = middle_off(s2)
                 if other is not None and depth in other:
                     variants[CMID] = mix_parts(variants["edges"], other[depth], set(blocks))
+                    # which block carries it: A's old edges + A's middle, with ONE block taken from C
+                    for b in blocks:
+                        variants[f"edges, C's {b}"] = mix_parts(variants["edges"], other[depth], {b})
                 for g, state in variants.items():
                     sw = score(state)
                     span = f2["story"] - base["story"]

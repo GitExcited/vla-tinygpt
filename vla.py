@@ -62,6 +62,7 @@ class Config:
     # stage 3: the same, for relearning (e.g. relearn_trainable=head: only the output head relearns)
     relearn_trainable: str = ""
     relearn_frozen: str = ""
+    relearn_reset: str = ""        # stage 3: these parts start from fresh random weights (same draw for A and C)
     grad_clip: float = 1.0
     # stage lengths
     pretrain_steps: int = 5000
@@ -158,6 +159,23 @@ def trainable_params(model, cfg, trainable: str, frozen: str, stage: str, quiet=
 
 def stage2_params(model, cfg):
     return trainable_params(model, cfg, cfg.orth_trainable, cfg.orth_frozen, "stage 2")
+
+
+@torch.no_grad()
+def reset_parts(model, cfg):
+    """Fresh random weights (the model's own init: normal(0, 0.02), zero biases, LayerNorm 1/0) for
+    the parts in cfg.relearn_reset. The draw depends only on the seed, so A and C get the same one."""
+    parts = {p.strip() for p in cfg.relearn_reset.split(",") if p.strip()}
+    gen = torch.Generator(device="cpu").manual_seed(10_000 + cfg.seed)
+    for name, p in model.named_parameters():
+        if part_of(name) not in parts:
+            continue
+        if name.endswith("bias"):
+            p.zero_()
+        elif p.dim() == 1:                          # LayerNorm weight
+            p.fill_(1.0)
+        else:
+            p.copy_(torch.randn(p.shape, generator=gen) * 0.02)
 
 
 def stage3_params(model, cfg, quiet=False):
@@ -627,6 +645,8 @@ def run_seed(cfg: Config, chunks: dict, vocab: int, arms, out_dir: str, ckpt_dir
             relearn_by_depth[str(depth)] = {}
             for sub in subsets:
                 m = model_from(by_depth[depth])          # every pile branches from the same weights
+                if cfg.relearn_reset:
+                    reset_parts(m, cfg)
                 if sub == subsets[0]:
                     probes[f"stage3_start_d{depth}"] = probe(m, chunks, cfg)
                     if depth == final:
