@@ -1,0 +1,120 @@
+"""Two clocks? Put old parts back at EVERY stage-2 depth (no training).
+
+For each A/C run with a stage-1 checkpoint (save_stage1=1), at every saved stage-2 depth,
+take the forgotten model and put back the end-of-stage-1 weights of:
+  head    the output head only
+  edges   both ends: token table, position table, final norm, output head
+  middle  all transformer blocks (the ends keep their stage-2 weights)
+  + every single part on its own
+and score the story test (and code test). Recovery = share of the story forgetting undone:
+  (story_forgotten - story_swapped) / (story_forgotten - story_stage1)
+1 = back to the stage-1 level, 0 = no help. If the knowledge sits intact in the middle and only
+the ends were re-wired, putting the ends back recovers a lot; once the middle itself has eroded,
+it stops working. Arm C (Wikipedia, never knew stories) is the control.
+
+usage: python swap.py results/long_wd results/long_nowd --ckpt-dir ../vla-tinygpt/checkpoints
+           [--data-dir ...]
+Writes swap.json and swap.md into each results folder.
+"""
+import argparse, glob, json, os
+from dataclasses import fields, replace
+
+import torch
+
+from vla import Config, load_real_data, load_smoke_data, to_chunks, TinyGPT, eval_loss, stage12_key, log
+from layers import part_of, parts_in
+
+
+def mix_parts(base, other, parts):
+    return {k: (other[k] if part_of(k) in parts else v) for k, v in base.items()}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("folders", nargs="+")
+    p.add_argument("--ckpt-dir", default="checkpoints")
+    p.add_argument("--data-dir", default=None)
+    p.add_argument("--mem-frac", type=float, default=None)
+    args = p.parse_args()
+    if torch.cuda.is_available() and args.mem_frac:
+        torch.cuda.set_per_process_memory_fraction(args.mem_frac)
+    known = {f.name for f in fields(Config)}
+    data_key, chunks, vocab = None, None, None
+
+    for folder in args.folders:
+        tag = os.path.basename(os.path.normpath(folder))
+        report, lines = {}, [f"# Swap old parts back at every depth: {tag}", "",
+                             "Recovery = share of the story forgetting undone by putting that part's stage-1 weights back "
+                             "(1 = all the way back, 0 = no help). Story loss in brackets.", ""]
+        for path in sorted(glob.glob(os.path.join(folder, "seed*_arm*.json"))):
+            run = json.load(open(path))
+            arm, seed = run["arm"], run["seed"]
+            if arm not in ("A", "C"):
+                continue
+            cfg = Config(**{k: v for k, v in run["config"].items() if k in known})
+            cfg.device = "cuda" if torch.cuda.is_available() else "cpu"
+            ckpt = os.path.join(args.ckpt_dir, f"seed{seed}_arm{arm}_{stage12_key(cfg)}.pt")
+            if not os.path.exists(ckpt):
+                log(f"{tag} seed {seed} arm {arm}: no checkpoint {ckpt}, skipped")
+                continue
+            saved = torch.load(ckpt, map_location="cpu")
+            if "stage1" not in saved:
+                log(f"{tag} seed {seed} arm {arm}: no stage-1 weights, skipped")
+                continue
+            dcfg = replace(cfg, data_dir=args.data_dir) if args.data_dir else cfg
+            key = (cfg.smoke, cfg.code_source, cfg.strip_comments, cfg.pretrain_steps, cfg.orth_steps,
+                   cfg.relearn_tokens, cfg.val_tokens, cfg.block_size, cfg.batch_size)
+            if key != data_key:
+                data, vocab = load_smoke_data(dcfg) if cfg.smoke else load_real_data(dcfg)
+                chunks = {k: to_chunks(data[k], cfg.block_size) for k in ("pre_val", "orth_val")}
+                data_key = key
+            model = TinyGPT(cfg, vocab).to(cfg.device)
+
+            def score(state):
+                model.load_state_dict(state)
+                return {"story": eval_loss(model, chunks["pre_val"], cfg),
+                        "code": eval_loss(model, chunks["orth_val"], cfg)}
+
+            s1 = saved["stage1"]
+            parts = parts_in(s1)
+            blocks = [q for q in parts if q.startswith("block")]
+            groups = {"head": ["head"], "edges": ["tok", "pos", "ln_f", "head"], "middle": blocks}
+            groups.update({q: [q] for q in parts if q not in groups})
+            base = score(s1)
+            r = {"stage1": base, "depths": {}}
+            for depth in sorted(saved["depths"]):
+                s2 = saved["depths"][depth]
+                f2 = score(s2)
+                row = {"forgotten": f2, "swap": {}}
+                for g, members in groups.items():
+                    sw = score(mix_parts(s2, s1, set(members)))
+                    span = f2["story"] - base["story"]
+                    sw["recovery"] = (f2["story"] - sw["story"]) / span if abs(span) > 1e-6 else float("nan")
+                    row["swap"][g] = sw
+                r["depths"][str(depth)] = row
+                log(f"{tag} seed {seed} arm {arm} depth {depth}: story {f2['story']:.2f} | head "
+                    f"{row['swap']['head']['recovery']:.2f} edges {row['swap']['edges']['recovery']:.2f} "
+                    f"middle {row['swap']['middle']['recovery']:.2f}")
+            report[f"seed{seed}_arm{arm}"] = r
+            del saved, model
+
+            ds = sorted(r["depths"], key=int)
+            lines += [f"## seed {seed}, arm {arm} (stage-1 story loss {base['story']:.2f})", "",
+                      "| put back | " + " | ".join(f"{d} steps" for d in ds) + " |",
+                      "|---|" + "---|" * len(ds),
+                      "| (nothing: forgotten model) | " + " | ".join(
+                          f"({r['depths'][d]['forgotten']['story']:.2f})" for d in ds) + " |"]
+            for g in groups:
+                lines.append(f"| {g} | " + " | ".join(
+                    f"{r['depths'][d]['swap'][g]['recovery']:.2f} ({r['depths'][d]['swap'][g]['story']:.2f})"
+                    for d in ds) + " |")
+            lines.append("")
+
+        if report:
+            json.dump(report, open(os.path.join(folder, "swap.json"), "w"), indent=1)
+            open(os.path.join(folder, "swap.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+            print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
