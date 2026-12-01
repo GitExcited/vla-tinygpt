@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stairs, batch 3 (Nov 30 2026): the follow-ups Ayub is likely to ask for.   bash run_stairs3.sh
+# Stairs, batch 3 (Nov 30 2026): partial relearning, string stripping, matched-skill freezing.   bash run_stairs3.sh
 #
 # Waits until no run_stairs2.sh is running (WAIT_FOR=0 skips the wait), then, quickest first:
 #   3+ Relearn with only part of the model, from batch 1's long_wd checkpoints (seeds 0 1, arms A C):
@@ -7,7 +7,7 @@
 #        b. everything except the output head relearns          -> results/s3_nohead
 #   1+ Code with comments, docstrings AND string contents removed, v2, seeds 0 1, arms A C
 #                                                               -> results/strip_str
-#   4  Ayub's freezing idea, made fair: 20k code steps on the long-run code (same as long_wd), so
+#   4  last-2-blocks freezing, made fair: 20k code steps on the long-run code (same as long_wd), so
 #      the frozen models can be compared with long_wd at the same code skill (matched.py):
 #        a. only the last 2 blocks + ln_f + head train          -> results/s4f_onlytop2
 #        b. the last 2 blocks + ln_f + head are frozen          -> results/s4f_freezetop2

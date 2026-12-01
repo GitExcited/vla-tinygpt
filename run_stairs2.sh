@@ -2,7 +2,7 @@
 # Stairs, batch 2 (Nov 2026): queued behind batch 1 so the GPU never sits idle.   bash run_stairs2.sh
 #
 # Waits until no run_stairs1.sh is running (WAIT_FOR=0 skips the wait), then, in order of value:
-#   4  Ayub's layer idea, literal version (last 2 of 6 blocks), arms A and C, seed 0, standard v2 run:
+#   4  freeze or train only the last 2 of 6 blocks in stage 2, arms A and C, seed 0, standard v2 run:
 #        a. only the last 2 blocks + ln_f + output head train in stage 2          -> results/s4_onlytop2
 #        b. the last 2 blocks + ln_f + output head are frozen in stage 2           -> results/s4_freezetop2
 #        c. only the output head is frozen in stage 2                              -> results/s4_freezehead
@@ -59,7 +59,7 @@ step "run $RUN_ID on $(hostname), GPU $CUDA_VISIBLE_DEVICES"
 git rev-parse --short HEAD 2>/dev/null | sed 's/^/code version: /'
 nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader 2>/dev/null
 
-step "STEP 4: Ayub's last-2-layers idea (~2 h)"
+step "STEP 4: last-2-blocks freezing variants (~2 h)"
 run s4_onlytop2   $PY vla.py --preset v2 $FLAGS --seeds 0 --arms A C --tag s4_onlytop2$SUF   --set $DATA orth_trainable=$TOP2,ln_f,head
 run s4_freezetop2 $PY vla.py --preset v2 $FLAGS --seeds 0 --arms A C --tag s4_freezetop2$SUF --set $DATA orth_frozen=$TOP2,ln_f,head
 run s4_freezehead $PY vla.py --preset v2 $FLAGS --seeds 0 --arms A C --tag s4_freezehead$SUF --set $DATA orth_frozen=head
