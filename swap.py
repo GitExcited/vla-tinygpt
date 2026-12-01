@@ -45,7 +45,10 @@ def main():
     p.add_argument("--ckpt-dir", default="checkpoints")
     p.add_argument("--data-dir", default=None)
     p.add_argument("--mem-frac", type=float, default=None)
+    p.add_argument("--seeds", type=int, nargs="*", default=None,
+                   help="only these seeds; output then goes to swap_seed<...>.json/.md")
     args = p.parse_args()
+    out_name = "swap" + ("_seed" + "-".join(map(str, args.seeds)) if args.seeds else "")
     if torch.cuda.is_available() and args.mem_frac:
         torch.cuda.set_per_process_memory_fraction(args.mem_frac)
     known = {f.name for f in fields(Config)}
@@ -59,7 +62,7 @@ def main():
         for path in sorted(glob.glob(os.path.join(folder, "seed*_arm*.json"))):
             run = json.load(open(path))
             arm, seed = run["arm"], run["seed"]
-            if arm not in ("A", "C"):
+            if arm not in ("A", "C") or (args.seeds and seed not in args.seeds):
                 continue
             cfg = Config(**{k: v for k, v in run["config"].items() if k in known})
             cfg.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -72,7 +75,7 @@ def main():
                 log(f"{tag} seed {seed} arm {arm}: no stage-1 weights, skipped")
                 continue
             dcfg = replace(cfg, data_dir=args.data_dir) if args.data_dir else cfg
-            key = (cfg.smoke, cfg.code_source, cfg.strip_comments, cfg.pretrain_steps, cfg.orth_steps,
+            key = (cfg.smoke, cfg.code_source, cfg.orth_config, cfg.strip_comments, cfg.pretrain_steps, cfg.orth_steps,
                    cfg.relearn_tokens, cfg.val_tokens, cfg.block_size, cfg.batch_size)
             if key != data_key:
                 data, vocab = load_smoke_data(dcfg) if cfg.smoke else load_real_data(dcfg)
@@ -128,8 +131,8 @@ def main():
             lines.append("")
 
         if report:
-            json.dump(report, open(os.path.join(folder, "swap.json"), "w"), indent=1)
-            open(os.path.join(folder, "swap.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+            json.dump(report, open(os.path.join(folder, out_name + ".json"), "w"), indent=1)
+            open(os.path.join(folder, out_name + ".md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
             print("\n".join(lines))
 
 

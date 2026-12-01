@@ -83,7 +83,9 @@ class Config:
     val_tokens: int = 300_000
     data_dir: str = "data_cache"
     # stage-2 (code) data
-    code_source: str = "codeparrot/codeparrot-clean-valid"   # HF dataset with a "content" field
+    code_source: str = "codeparrot/codeparrot-clean-valid"   # HF dataset for stage 2 (any text works)
+    orth_config: str = ""          # its HF config name, e.g. "20231101.simple" for wikimedia/wikipedia
+    orth_field: str = "content"    # its text field ("text" for most non-code datasets)
     strip_comments: bool = False   # remove Python comments and docstrings from the code
     strip_strings: bool = False    # also empty every other string literal ("Hello" -> ""); needs strip_comments
     # saved for layers.py; these change nothing about training
@@ -123,7 +125,7 @@ STAGE12_FIELDS = ("seed", "smoke", "block_size", "d_model", "n_layer", "n_head",
                   "tie_weights", "stage2_depths")
 # added later; part of the key only when changed from the default, so older checkpoints stay valid
 STAGE12_FIELDS_NEW = ("orth_weight_decay", "code_source", "strip_comments", "save_stage1",
-                      "orth_trainable", "orth_frozen", "strip_strings")
+                      "orth_trainable", "orth_frozen", "strip_strings", "orth_config", "orth_field")
 
 
 def part_of(name: str) -> str:
@@ -336,6 +338,8 @@ def load_real_data(cfg: Config):
     suffix = ""
     if cfg.code_source != Config.code_source:
         suffix += "_" + cfg.code_source.replace("/", "-")
+    if cfg.orth_config:
+        suffix += "_" + cfg.orth_config.replace("/", "-")
     if cfg.strip_strings and not cfg.strip_comments:
         raise SystemExit("strip_strings needs strip_comments=1")
     if cfg.strip_comments:
@@ -351,7 +355,8 @@ def load_real_data(cfg: Config):
     pre_val = _stream_tokens(enc, cfg.val_tokens, "roneneldan/TinyStories", "text", split="validation")
     pre_C = _stream_tokens(enc, n_pre, "Salesforce/wikitext", "text", name="wikitext-103-raw-v1")
     stats = {}
-    orth_all = _stream_tokens(enc, n_orth + cfg.val_tokens, cfg.code_source, "content",
+    orth_all = _stream_tokens(enc, n_orth + cfg.val_tokens, cfg.code_source, cfg.orth_field,
+                              name=cfg.orth_config or None,
                               transform=((lambda s: strip_python(s, strings=cfg.strip_strings))
                                          if cfg.strip_comments else None), stats=stats)
     if stats:
