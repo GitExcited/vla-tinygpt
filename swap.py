@@ -29,6 +29,16 @@ def mix_parts(base, other, parts):
     return {k: (other[k] if part_of(k) in parts else v) for k, v in base.items()}
 
 
+def middle_off(state):
+    """Every block's output projections (attention proj and the MLP's last layer) set to zero, so
+    each block adds nothing to the residual stream: the model is just tok+pos -> ln_f -> head."""
+    out = dict(state)
+    for k, v in state.items():
+        if k.startswith("blocks.") and (".proj." in k or ".mlp.2." in k):
+            out[k] = torch.zeros_like(v)
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folders", nargs="+")
@@ -81,30 +91,37 @@ def main():
             groups = {"head": ["head"], "edges": ["tok", "pos", "ln_f", "head"], "middle": blocks}
             groups.update({q: [q] for q in parts if q not in groups})
             base = score(s1)
-            r = {"stage1": base, "depths": {}}
+            r = {"stage1": base, "stage1_middle_off": score(middle_off(s1)), "depths": {}}
             for depth in sorted(saved["depths"]):
                 s2 = saved["depths"][depth]
                 f2 = score(s2)
                 row = {"forgotten": f2, "swap": {}}
-                for g, members in groups.items():
-                    sw = score(mix_parts(s2, s1, set(members)))
+                variants = {g: mix_parts(s2, s1, set(members)) for g, members in groups.items()}
+                # control: old edges with the middle switched off -- what the old ends do on their own
+                variants["edges, middle off"] = middle_off(variants["edges"])
+                variants["middle off"] = middle_off(s2)
+                for g, state in variants.items():
+                    sw = score(state)
                     span = f2["story"] - base["story"]
                     sw["recovery"] = (f2["story"] - sw["story"]) / span if abs(span) > 1e-6 else float("nan")
                     row["swap"][g] = sw
                 r["depths"][str(depth)] = row
                 log(f"{tag} seed {seed} arm {arm} depth {depth}: story {f2['story']:.2f} | head "
                     f"{row['swap']['head']['recovery']:.2f} edges {row['swap']['edges']['recovery']:.2f} "
-                    f"middle {row['swap']['middle']['recovery']:.2f}")
+                    f"middle {row['swap']['middle']['recovery']:.2f} | edges+middle off "
+                    f"{row['swap']['edges, middle off']['story']:.2f} (stage-1 model, middle off: "
+                    f"{r['stage1_middle_off']['story']:.2f})")
             report[f"seed{seed}_arm{arm}"] = r
             del saved, model
 
             ds = sorted(r["depths"], key=int)
-            lines += [f"## seed {seed}, arm {arm} (stage-1 story loss {base['story']:.2f})", "",
+            lines += [f"## seed {seed}, arm {arm} (stage-1 story loss {base['story']:.2f}; "
+                      f"stage-1 model with the middle off {r['stage1_middle_off']['story']:.2f})", "",
                       "| put back | " + " | ".join(f"{d} steps" for d in ds) + " |",
                       "|---|" + "---|" * len(ds),
                       "| (nothing: forgotten model) | " + " | ".join(
                           f"({r['depths'][d]['forgotten']['story']:.2f})" for d in ds) + " |"]
-            for g in groups:
+            for g in r["depths"][ds[0]]["swap"]:
                 lines.append(f"| {g} | " + " | ".join(
                     f"{r['depths'][d]['swap'][g]['recovery']:.2f} ({r['depths'][d]['swap'][g]['story']:.2f})"
                     for d in ds) + " |")
