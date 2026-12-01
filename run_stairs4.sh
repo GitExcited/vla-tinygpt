@@ -4,7 +4,7 @@
 # Data first (no GPU, runs right away), then waits until no run_stairs3.sh is running, then:
 #   SIMILARITY  stage-2 data from far to near the stories, 10k steps, arms A C, seed 0:
 #                 code (= batch 1's long_wd, not rerun), Wikipedia (en), web text (FineWeb-Edu),
-#                 Simple English Wikipedia                 -> results/sim_wiki, sim_web, sim_simple
+#                 Simple English Wikipedia (8k steps: it has only ~70M tokens) -> results/sim_wiki, sim_web, sim_simple
 #   SIZE        second seed of the width runs (192 and 768; 384 already has 2 seeds), 20k steps
 #                                                          -> MAIN_B2/results/s5_small, s5_big (next to seed 0)
 #   SIMILARITY  seed 1 of the three new rungs
@@ -46,12 +46,14 @@ WEB="code_source=HuggingFaceFW/fineweb-edu orth_config=sample-10BT orth_field=te
 SIMPLE="code_source=wikimedia/wikipedia orth_config=20231101.simple orth_field=text"
 if [ -n "${SMOKE:-}" ]; then
   FLAGS="--smoke"; SUF="_smoke"; B2=.
-  SIM="orth_steps=1500 stage2_depths=100,500,1500 save_stage1=1 weight_decay=0.1"
+  SIM="orth_steps=1500 stage2_depths=100,500,1500 save_stage1=1 weight_decay=0.1"; SIM_SIMPLE=$SIM
   LONG="orth_steps=1500 stage2_depths=100,500,1500 save_stage1=1 weight_decay=0.1"
   SMALL="d_model=32 n_head=4"; BIG="d_model=128 n_head=4"
 else
   FLAGS=""; SUF=""
   SIM="orth_steps=10000 stage2_depths=100,500,1000,2000,5000,10000 save_stage1=1"
+  # Simple English Wikipedia has only ~70.6M tokens: 8k steps (66M) instead of repeating data
+  SIM_SIMPLE="orth_steps=8000 stage2_depths=100,500,1000,2000,5000,8000 save_stage1=1"
   # same as batch 2's width runs, so seed 1 matches seed 0
   LONG="orth_steps=20000 stage2_depths=100,500,1000,2000,5000,10000,20000 code_source=codeparrot/codeparrot-clean save_stage1=1 relearn_snapshots=1,2,5,10,25,50,100,500 relearn_snapshot_depth=5000"
   SMALL="d_model=192 n_head=6"; BIG="d_model=768 n_head=6"
@@ -64,7 +66,7 @@ step "data for the three new stage-2 sets (downloads; no GPU)"
 if [ -z "${SMOKE:-}" ]; then
   run data_wiki   $PY vla.py --preset v2 --prepare-only --set $DATA $SIM $WIKI
   run data_web    $PY vla.py --preset v2 --prepare-only --set $DATA $SIM $WEB
-  run data_simple $PY vla.py --preset v2 --prepare-only --set $DATA $SIM $SIMPLE
+  run data_simple $PY vla.py --preset v2 --prepare-only --set $DATA $SIM_SIMPLE $SIMPLE
   run tokstats    $PY tokstats.py ${DATA_DIR:-data_cache}/real_*wikimedia*npz ${DATA_DIR:-data_cache}/real_*fineweb*npz
   cat results/tokstats.md 2>/dev/null | tail -n 40
 fi
@@ -77,8 +79,8 @@ nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader 2
 
 sim_rungs() {   # sim_rungs <seed>
   for r in wiki web simple; do
-    case $r in wiki) S=$WIKI;; web) S=$WEB;; simple) S=$SIMPLE;; esac
-    run sim_${r}_s$1 $PY vla.py --preset v2 $FLAGS $CAP --seeds $1 --arms A C --tag sim_$r$SUF --set $DATA $SIM $S
+    case $r in wiki) S="$SIM $WIKI";; web) S="$SIM $WEB";; simple) S="$SIM_SIMPLE $SIMPLE";; esac
+    run sim_${r}_s$1 $PY vla.py --preset v2 $FLAGS $CAP --seeds $1 --arms A C --tag sim_$r$SUF --set $DATA $S
     run sim_${r}_s$1_d $PY depths.py results/sim_$r$SUF
     run sim_${r}_s$1_swap $PY swap.py results/sim_$r$SUF $DD --mem-frac 0.10
   done
