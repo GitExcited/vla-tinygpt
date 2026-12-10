@@ -91,3 +91,16 @@ python vla.py --seeds 0 1 2 --tag gentle2  --set orth_lr=1e-4            # chang
 
 - **The relearning pile repeats.** 500 stage-3 steps loop over the 1M-token pile about 4 times. Late stage-3 numbers partly measure overfitting to that pile.
 - **Stage 2 is not a gentle fine-tune.** It uses the same learning rate and length as stage 1, which is why A forgets so much. `--set orth_lr=...` tests a gentler version.
+
+## New experiment: predicting forgetting before training (Dec 2026)
+
+Separate from everything above; code only, in `predict-forgetting/`. Question: before continuing to train a language model on new data, can cheap signals tell how much it will forget?
+
+- **Setup.** Pythia (trained on the Pile) is trained further on one new dataset at a time. Forgetting = rise in loss on held-out Pile documents, in bits per byte, minus the rise of a control run that continues on more Pile text.
+- **Files.**
+  - `prep.py`: builds the token streams (34 datasets) and the held-out Pile documents. `check_data.py` checks them.
+  - `signals.py`: signals measured before any training (vocabulary, starting loss, activations, gradients).
+  - `run.py`: one training run, with the Pile loss recorded along the way.
+  - `analyze.py`, `predict.py`: rank agreement of each signal with forgetting, and prediction of the amount on held-out datasets.
+  - `*.sh`: Slurm scripts (set `--account`). Order: `fetch_data.sh` on a login node, `job_prep.sh`, `job_signals.sh`, `make_jobs.sh`, then `sbatch --array=1-$(wc -l < jobs.txt)%12 job_array.sh`.
+- **Needs.** `torch`, `transformers`, `huggingface_hub`, `numpy`, `pyarrow`, and the `zstd` command.

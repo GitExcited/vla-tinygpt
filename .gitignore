@@ -7,3 +7,8 @@ __pycache__/
 logs/
 results_*.tgz
 results/*_smoke/
+
+predict-forgetting/data/
+predict-forgetting/results*/
+predict-forgetting/signals*/
+hf_cache/
